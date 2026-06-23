@@ -1,7 +1,7 @@
 FROM alpine:latest AS ca-certs
 RUN apk add -U --no-cache ca-certificates
 
-FROM golang:1.17 AS go-builder
+FROM golang:1.23 AS go-builder
 
 WORKDIR /go/src/main
 COPY . .

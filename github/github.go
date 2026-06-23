@@ -2,10 +2,10 @@ package github
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
@@ -14,12 +14,23 @@ import (
 
 const root string = "https://api.github.com/"
 
+const graphQLEndpoint = "https://api.github.com/graphql"
+
+// requestTimeout bounds every HTTP call so a stalled connection can't hang the
+// whole run (the daily update makes hundreds of sequential requests).
+const requestTimeout = 60 * time.Second
+
 type HTTPGithubClient struct {
-	wrappers []net.Wrapper
+	wrappers   []net.Wrapper
+	httpClient *http.Client
 }
 
 func (client HTTPGithubClient) Request(url string, body string) ([]byte, error) {
-	httpClient := &http.Client{}
+	httpClient := client.httpClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: requestTimeout}
+	}
+
 	var req *http.Request
 	var err error
 	if body != "" {
@@ -61,6 +72,126 @@ func (client HTTPGithubClient) User(login string) (User, error) {
 	return user, nil
 }
 
+// searchUsersQuery is the GraphQL document used to page through users. The
+// dynamic parts (the search expression and pagination cursor) are passed as
+// GraphQL variables rather than being interpolated into the document, which
+// keeps the request valid even when a location contains quotes or other
+// special characters.
+const searchUsersQuery = `query($searchQuery: String!, $first: Int!, $after: String) {
+  search(type: USER, query: $searchQuery, first: $first, after: $after) {
+    userCount
+    edges {
+      node {
+        __typename
+        ... on User {
+          login
+          avatarUrl
+          name
+          company
+          organizations(first: 100) {
+            nodes {
+              login
+            }
+          }
+          followers {
+            totalCount
+          }
+          contributionsCollection {
+            contributionCalendar {
+              totalContributions
+            }
+            totalCommitContributions
+            totalPullRequestContributions
+            restrictedContributionsCount
+          }
+        }
+      }
+      cursor
+    }
+  }
+}`
+
+type graphQLRequest struct {
+	Query     string                 `json:"query"`
+	Variables map[string]interface{} `json:"variables"`
+}
+
+type graphQLResponse struct {
+	Data   *graphQLData   `json:"data"`
+	Errors []graphQLError `json:"errors"`
+}
+
+type graphQLError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+type graphQLData struct {
+	Search searchResult `json:"search"`
+}
+
+type searchResult struct {
+	UserCount int          `json:"userCount"`
+	Edges     []searchEdge `json:"edges"`
+}
+
+type searchEdge struct {
+	Cursor string   `json:"cursor"`
+	Node   userNode `json:"node"`
+}
+
+type userNode struct {
+	Typename      string `json:"__typename"`
+	Login         string `json:"login"`
+	AvatarURL     string `json:"avatarUrl"`
+	Name          string `json:"name"`
+	Company       string `json:"company"`
+	Organizations struct {
+		Nodes []struct {
+			Login string `json:"login"`
+		} `json:"nodes"`
+	} `json:"organizations"`
+	Followers struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"followers"`
+	ContributionsCollection struct {
+		ContributionCalendar struct {
+			TotalContributions int `json:"totalContributions"`
+		} `json:"contributionCalendar"`
+		TotalCommitContributions      int `json:"totalCommitContributions"`
+		TotalPullRequestContributions int `json:"totalPullRequestContributions"`
+		RestrictedContributionsCount  int `json:"restrictedContributionsCount"`
+	} `json:"contributionsCollection"`
+}
+
+// toUser maps a decoded GraphQL user node into the public User type. Because
+// the node is a typed struct, missing or null JSON fields decode to their zero
+// value instead of panicking the way the previous map[string]interface{}
+// parsing did.
+func toUser(node userNode) User {
+	organizations := []string{}
+	for _, org := range node.Organizations.Nodes {
+		organizations = append(organizations, org.Login)
+	}
+
+	contributionCount := node.ContributionsCollection.ContributionCalendar.TotalContributions
+	privateContributionCount := node.ContributionsCollection.RestrictedContributionsCount
+
+	return User{
+		Login:                    node.Login,
+		AvatarURL:                node.AvatarURL,
+		Name:                     node.Name,
+		Company:                  node.Company,
+		Organizations:            organizations,
+		FollowerCount:            node.Followers.TotalCount,
+		ContributionCount:        contributionCount,
+		PublicContributionCount:  contributionCount - privateContributionCount,
+		PrivateContributionCount: privateContributionCount,
+		CommitsCount:             node.ContributionsCollection.TotalCommitContributions,
+		PullRequestsCount:        node.ContributionsCollection.TotalPullRequestContributions,
+	}
+}
+
 func (client HTTPGithubClient) SearchUsers(query UserSearchQuery) (GithubSearchResults, error) {
 	users := []User{}
 	userLogins := map[string]bool{}
@@ -82,149 +213,96 @@ Pages:
 			followerCountQueryStr = fmt.Sprintf(" followers:<%d", minFollowerCount)
 		}
 		for currentPage := 1; currentPage <= (maxPerQuery / perPage); currentPage++ {
-			cursorQueryStr := ""
+			searchQuery := fmt.Sprintf("%s%s sort:%s-%s", query.Q, followerCountQueryStr, query.Sort, query.Order)
+
+			var after interface{}
 			if previousCursor != "" {
-				cursorQueryStr = fmt.Sprintf(", after: \\\"%s\\\"", previousCursor)
+				after = previousCursor
 			}
-			graphQlString := fmt.Sprintf(`{ "query": "query {
-        search(type: USER, query:\"%s%s sort:%s-%s\", first: %d%s) {
-          userCount
-          edges {
-            node {
-              __typename
-              ... on User {
-                login,
-                avatarUrl,
-                name,
-                company,
-                organizations(first: 100) {
-                  nodes {
-                    login
-                  }
-                }
-                followers {
-                  totalCount
-                }
-                contributionsCollection {
-                  contributionCalendar {
-                    totalContributions
-                  },
-                  totalCommitContributions,
-                  totalPullRequestContributions,
-                  restrictedContributionsCount
-                }
-              }
-            },
-            cursor
-          }
-        }
-      }" }`, query.Q, followerCountQueryStr, query.Sort, query.Order, perPage, cursorQueryStr)
 
-			re := regexp.MustCompile(`\r?\n`)
-			graphQlString = re.ReplaceAllString(graphQlString, " ")
-
-			body, err := client.Request("https://api.github.com/graphql", graphQlString)
+			requestBody, err := json.Marshal(graphQLRequest{
+				Query: searchUsersQuery,
+				Variables: map[string]interface{}{
+					"searchQuery": searchQuery,
+					"first":       perPage,
+					"after":       after,
+				},
+			})
 			if err != nil {
-				retryCount++
-				if retryCount < maxRetryCount {
-					log.Println("error making graphql request... retrying")
-					time.Sleep(10 * time.Second)
-					continue Pages
-				} else {
-					log.Fatalln("Too many errors received. Quitting.")
-				}
+				return GithubSearchResults{}, fmt.Errorf("building GraphQL request: %w", err)
 			}
 
-			var response interface{}
+			body, err := client.Request(graphQLEndpoint, string(requestBody))
+			if err != nil {
+				// Authentication/permission failures will never succeed on a
+				// retry, so fail fast instead of burning the whole retry budget.
+				var httpErr *net.HTTPError
+				if errors.As(err, &httpErr) &&
+					(httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden) {
+					return GithubSearchResults{}, fmt.Errorf("GitHub API request failed: %w", err)
+				}
+				retryCount++
+				if retryCount >= maxRetryCount {
+					return GithubSearchResults{}, fmt.Errorf("too many errors making GraphQL request: %w", err)
+				}
+				log.Println("error making graphql request... retrying")
+				time.Sleep(10 * time.Second)
+				continue Pages
+			}
+
+			var response graphQLResponse
 			if err := json.Unmarshal(body, &response); err != nil {
 				retryCount++
-				if retryCount < maxRetryCount {
-					log.Println("error unmarshalling JSON response... retrying")
-					time.Sleep(10 * time.Second)
-					continue Pages
-				} else {
-					log.Fatalln("Too many errors received. Quitting.")
+				if retryCount >= maxRetryCount {
+					return GithubSearchResults{}, fmt.Errorf("too many errors unmarshalling JSON response: %w", err)
 				}
-			}
-			rootNode := response.(map[string]interface{})
-			if val, ok := rootNode["errors"]; ok {
-				retryCount++
-				if retryCount < maxRetryCount {
-					log.Printf("Received error response (retrying): %+v", val)
-					time.Sleep(10 * time.Second)
-					continue Pages
-				} else {
-					log.Fatalln("Too many errors received. Quitting.")
-				}
-			}
-			dataNode, ok := rootNode["data"].(map[string]interface{})
-			if !ok {
-				retryCount++
-				if retryCount < maxRetryCount {
-					log.Println("Error accessing data element")
-					time.Sleep(10 * time.Second)
-					continue Pages
-				} else {
-					log.Fatalln("Too many errors received. Quitting.")
-				}
+				log.Println("error unmarshalling JSON response... retrying")
+				time.Sleep(10 * time.Second)
+				continue Pages
 			}
 
-			searchNode := dataNode["search"].(map[string]interface{})
-			totalUsersCount = int(searchNode["userCount"].(float64))
-			edgeNodes := searchNode["edges"].([]interface{})
+			if len(response.Errors) > 0 {
+				retryCount++
+				if retryCount >= maxRetryCount {
+					return GithubSearchResults{}, fmt.Errorf("too many error responses from GitHub: %+v", response.Errors)
+				}
+				log.Printf("Received error response (retrying): %+v", response.Errors)
+				time.Sleep(10 * time.Second)
+				continue Pages
+			}
+
+			if response.Data == nil {
+				retryCount++
+				if retryCount >= maxRetryCount {
+					return GithubSearchResults{}, errors.New("too many errors: response missing data element")
+				}
+				log.Println("Error accessing data element")
+				time.Sleep(10 * time.Second)
+				continue Pages
+			}
+
+			searchNode := response.Data.Search
+			totalUsersCount = searchNode.UserCount
+			edgeNodes := searchNode.Edges
 
 			if len(edgeNodes) == 0 {
 				break Pages
 			}
 			totalCount += len(edgeNodes)
 
-		Edges:
 			for _, edge := range edgeNodes {
-				edgeNode := edge.(map[string]interface{})
-				userNode := edgeNode["node"].(map[string]interface{})
-				typename := userNode["__typename"].(string)
-				if typename != "User" {
-					continue Edges
-				}
-				login := userNode["login"].(string)
-				avatarURL := userNode["avatarUrl"].(string)
-				name := strPropOrEmpty(userNode, "name")
-				company := strPropOrEmpty(userNode, "company")
-				organizations := []string{}
-
-				orgNodes := userNode["organizations"].(map[string]interface{})["nodes"].([]interface{})
-				for _, orgNode := range orgNodes {
-
-					organizations = append(organizations, orgNode.(map[string]interface{})["login"].(string))
+				node := edge.Node
+				if node.Typename != "User" {
+					continue
 				}
 
-				followerCount := int(userNode["followers"].(map[string]interface{})["totalCount"].(float64))
-				contributionsCollection := userNode["contributionsCollection"].(map[string]interface{})
-				contributionCount := int(contributionsCollection["contributionCalendar"].(map[string]interface{})["totalContributions"].(float64))
-				privateContributionCount := int(contributionsCollection["restrictedContributionsCount"].(float64))
-				commitsCount := int(contributionsCollection["totalCommitContributions"].(float64))
-				pullRequestsCount := int(contributionsCollection["totalPullRequestContributions"].(float64))
-
-				user := User{
-					Login:                    login,
-					AvatarURL:                avatarURL,
-					Name:                     name,
-					Company:                  company,
-					Organizations:            organizations,
-					FollowerCount:            followerCount,
-					ContributionCount:        contributionCount,
-					PublicContributionCount:  (contributionCount - privateContributionCount),
-					PrivateContributionCount: privateContributionCount,
-					CommitsCount:             commitsCount,
-					PullRequestsCount:        pullRequestsCount}
-
-				if !userLogins[login] {
-					userLogins[login] = true
-					users = append(users, user)
+				if !userLogins[node.Login] {
+					userLogins[node.Login] = true
+					users = append(users, toUser(node))
 				}
 
-				previousCursor = edgeNode["cursor"].(string)
-				minFollowerCount = int(followerCount)
+				previousCursor = edge.Cursor
+				minFollowerCount = node.Followers.TotalCount
 			}
 		}
 	}
@@ -235,28 +313,15 @@ Pages:
 		TotalUserCount:       totalUsersCount}, nil
 }
 
-func strPropOrEmpty(obj map[string]interface{}, prop string) string {
-	switch t := obj[prop].(type) {
-	case string:
-		return t
-	default:
-		return ""
-	}
-
-}
-
 func (client HTTPGithubClient) Organizations(login string) ([]string, error) {
 	url := fmt.Sprintf("https://api.github.com/users/%s/orgs", login)
 	body, err := client.Request(url, "")
 	if err != nil {
-		log.Fatalf("error requesting organizations for user %+v", login)
-		return []string{}, err
+		return []string{}, fmt.Errorf("requesting organizations for user %q: %w", login, err)
 	}
 	orgResp := []OrgResponse{}
-	err = json.Unmarshal(body, &orgResp)
-	if err != nil {
-		log.Fatalf("error parsing organizations JSON for user %+v", login)
-		return []string{}, err
+	if err := json.Unmarshal(body, &orgResp); err != nil {
+		return []string{}, fmt.Errorf("parsing organizations JSON for user %q: %w", login, err)
 	}
 	orgs := []string{}
 
@@ -264,7 +329,7 @@ func (client HTTPGithubClient) Organizations(login string) ([]string, error) {
 		orgs = append(orgs, org.Organization)
 	}
 
-	return orgs, err
+	return orgs, nil
 }
 
 type OrgResponse struct {
@@ -272,7 +337,10 @@ type OrgResponse struct {
 }
 
 func NewGithubClient(wrappers ...net.Wrapper) HTTPGithubClient {
-	return HTTPGithubClient{wrappers: wrappers}
+	return HTTPGithubClient{
+		wrappers:   wrappers,
+		httpClient: &http.Client{Timeout: requestTimeout},
+	}
 }
 
 type User struct {
